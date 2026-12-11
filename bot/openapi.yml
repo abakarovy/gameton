@@ -1,0 +1,472 @@
+openapi: 3.0.1
+info:
+  title: Game API
+  description: Game API
+  contact: {}
+  version: '1.0'
+servers:
+  - url: https://games-test.datsteam.dev
+    description: Test server
+  - url: https://games.datsteam.dev
+    description: Production server
+paths:
+  /api/move:
+    post:
+      tags:
+        - player
+      summary: Queue mouse actions
+      description: |-
+        One action per mouse (id from GET /arena mice[]):
+        - move: "path" lists every cell of the route in order, each adjacent by side to the previous one, at most speed cells. From [187,50] to [187,52] send [[187,51],[187,52]], not the end cell alone;
+        - turn in place: "facing" without a path;
+        - heal: "heal" = cheese pieces to eat, without path or facing;
+        - dash: "target" = enemy id from enemy[], "path" ends on the target's cell and the attacker stops right before it, head unchanged; "boost": true spends cheese for a longer dash.
+        "equip" goes with any action. A mouse that is not listed waits. A command is rejected only when it is invalid (bad format, unknown mouse id, another round or turn); actions skipped or cut during the turn, dead mice included, are reported in moves[] of GET /arena and in /logs.
+      requestBody:
+        description: Mouse actions for the next turn
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/command.Player'
+        required: true
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/gamesdk.PublicError'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/gamesdk.PublicError'
+      security:
+        - ApiKeyAuth: []
+      x-codegen-request-body-name: request
+  /api/arena:
+    get:
+      tags:
+        - player
+      summary: Own mice, what they see and the results of the last turn
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/dto.PlayerResponse'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/gamesdk.PublicError'
+      security:
+        - ApiKeyAuth: []
+  /api/logs:
+    get:
+      tags:
+        - player
+      summary: Player logs
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/player.LogMessage'
+        '400':
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/gamesdk.PublicError'
+      security:
+        - ApiKeyAuth: []
+components:
+  schemas:
+    command.Mouse:
+      type: object
+      properties:
+        boost:
+          type: boolean
+          description: Boost spends dash.boostCost cheese to extend this dash to dash.boostedRange.
+        equip:
+          type: array
+          description: Equip lists item kinds (boots | belt | armor | cap) the mouse takes in place of what it wears in that slot, if such an item lies on the cell it ends this turn on; the worn one is left there. Empty slots fill on their own. It goes with any action, or alone for a mouse that stays put.
+          example:
+            - cap
+          items:
+            type: string
+        facing:
+          type: string
+          description: 'Facing turns the head in place (up | down | left | right). It is ignored with a path: a move turns the head along its steps.'
+          example: left
+        heal:
+          type: integer
+          description: Heal eats this many cheese pieces instead of moving or turning; each restores cheese.healHP up to max HP, the excess is lost.
+          example: 1
+        id:
+          type: string
+          example: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+        path:
+          type: array
+          description: 'Path lists every cell of the route in order, each adjacent by side to the previous one, not just the destination: from [187,50] to [187,52] it is [[187,51],[187,52]]. At most speed steps; the head follows the steps.'
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        target:
+          type: string
+          description: Target makes this a dash attack on a visible enemy (its id from enemy[]); the path ends on the target's cell, the attacker stops on the cell before it and strikes; the head keeps its facing, so that last step must match it. The range counts the steps before the target's cell.
+          example: 5f0c2e9a7b1d4c3e8a6f0b2d4c6e8a1f
+    command.Player:
+      type: object
+      example:
+        mice:
+          - heal: 1
+            id: mouse-1
+          - id: mouse-2
+            path: [[10, 5], [11, 5]]
+          - facing: left
+            id: mouse-3
+          - boost: true
+            id: mouse-4
+            path: [[20, 7], [21, 7]]
+            target: 5f0c2e9a7b1d4c3e8a6f0b2d4c6e8a1f
+          - equip:
+              - cap
+            id: mouse-5
+            path: [[188, 51], [189, 51], [190, 51]]
+        roundId: 7-3f9a1c
+        turnNo: 125
+      properties:
+        changeRespawn:
+          type: boolean
+        mice:
+          type: array
+          items:
+            $ref: '#/components/schemas/command.Mouse'
+        recall:
+          type: boolean
+          description: Recall takes every active mouse of the squad off the map after this turn's hits, while fewer than recallThreshold are active. Their own actions are skipped; undelivered coins, cheese and equipment are lost.
+        roundId:
+          type: string
+          description: RoundID and TurnNo, when given, must match GET /arena; a command built for another round or an old state is rejected instead of being applied.
+          example: 7-3f9a1c
+        turnNo:
+          type: integer
+          example: 125
+    dto.EnemyMouse:
+      type: object
+      properties:
+        dashCooldown:
+          type: integer
+          description: turns until a dash is allowed again, 0 = ready next turn
+        equipment:
+          $ref: '#/components/schemas/dto.MouseEquipment'
+        facing:
+          type: string
+          description: up | down | left | right
+          example: up
+        hp:
+          type: integer
+        id:
+          type: string
+        immunityTurns:
+          type: integer
+          description: upcoming turns still protected from hits after leaving the spawn
+        pocket:
+          $ref: '#/components/schemas/dto.MousePocket'
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          items:
+            type: integer
+        seenBy:
+          type: array
+          description: own mice whose personal vision covers this enemy
+          items:
+            type: string
+        speed:
+          type: integer
+          description: effective steps per turn, boots included
+        teamId:
+          type: string
+    dto.LootBag:
+      type: object
+      properties:
+        armor:
+          type: integer
+        belt:
+          type: integer
+        boots:
+          type: integer
+        cheese:
+          type: integer
+        coins:
+          type: integer
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          items:
+            type: integer
+    dto.Mouse:
+      type: object
+      properties:
+        dashCooldown:
+          type: integer
+          description: turns until a dash is allowed again, 0 = ready next turn
+        equipment:
+          $ref: '#/components/schemas/dto.MouseEquipment'
+        facing:
+          type: string
+          description: up | down | left | right
+          example: up
+        hp:
+          type: integer
+        id:
+          type: string
+        immunityTurns:
+          type: integer
+          description: upcoming turns still protected from hits after leaving the spawn
+        pocket:
+          $ref: '#/components/schemas/dto.MousePocket'
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          items:
+            type: integer
+        speed:
+          type: integer
+          description: effective steps per turn, boots included
+    dto.MouseEquipment:
+      type: object
+      properties:
+        armor:
+          type: integer
+        belt:
+          type: integer
+        boots:
+          type: integer
+        cap:
+          type: integer
+    dto.MousePocket:
+      type: object
+      properties:
+        cheese:
+          type: integer
+        coins:
+          type: integer
+    dto.MoveResult:
+      type: object
+      properties:
+        action:
+          type: string
+          description: move | dash | turn | heal | wait | recall
+          example: move
+        alive:
+          type: boolean
+        completed:
+          type: boolean
+          description: true when nothing cut the action short
+        facing:
+          type: string
+        mouseId:
+          type: string
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          description: cell after all movement
+          items:
+            type: integer
+        reason:
+          type: string
+          description: 'Reason is why the action stopped early: border | wall | spawn (the path hit an obstacle), collision (another mouse took the cell), trap | teleport (a trap fired), invalid (the command for this mouse was rejected, see /logs), noCheese (a boosted dash could not be paid), dead, recalled.'
+        requested:
+          type: integer
+          description: path steps asked for
+        steps:
+          type: integer
+          description: path steps actually done
+    dto.PlayerResponse:
+      type: object
+      properties:
+        armors:
+          type: array
+          description: visible armor on the ground
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        bags:
+          type: array
+          description: visible loot bags on the ground
+          items:
+            $ref: '#/components/schemas/dto.LootBag'
+        belts:
+          type: array
+          description: visible belts on the ground
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        boots:
+          type: array
+          description: visible boots on the ground
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        caps:
+          type: array
+          description: visible caps on the ground
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        cells:
+          type: array
+          description: visible walkable cells, e.g. [[220,111]]
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+        cheese:
+          type: array
+          description: visible cheese on the ground, each [x, y, amount]
+          items:
+            maxItems: 3
+            minItems: 3
+            type: array
+            items:
+              type: integer
+        coins:
+          type: array
+          description: visible coins on the ground, each [x, y, amount]
+          items:
+            maxItems: 3
+            minItems: 3
+            type: array
+            items:
+              type: integer
+        enemy:
+          type: array
+          description: other players' mice you can see
+          items:
+            $ref: '#/components/schemas/dto.EnemyMouse'
+        mice:
+          type: array
+          items:
+            $ref: '#/components/schemas/dto.Mouse'
+        moves:
+          type: array
+          description: outcome of the last turn for every mouse you commanded
+          items:
+            $ref: '#/components/schemas/dto.MoveResult'
+        nextTurnIn:
+          type: number
+          description: Time until the next turn in seconds
+          example: 0
+        roundId:
+          type: string
+          description: Round of this state; a new map gets a new id
+          example: 7-3f9a1c
+        trapEvents:
+          type: array
+          description: traps your mice triggered on the last turn
+          items:
+            $ref: '#/components/schemas/dto.TrapEvent'
+        traps:
+          type: array
+          description: visible rolling balls; hatches and teleports are hidden
+          items:
+            $ref: '#/components/schemas/dto.VisibleTrap'
+        turnNo:
+          type: integer
+          description: Current turn number
+          example: 0
+        walls:
+          type: array
+          description: visible walls this turn, e.g. [[221,112]]
+          items:
+            maxItems: 2
+            minItems: 2
+            type: array
+            items:
+              type: integer
+    dto.TrapEvent:
+      type: object
+      properties:
+        mouseId:
+          type: string
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          description: trap cell; for a teleport, its entrance
+          items:
+            type: integer
+        type:
+          type: string
+          description: hatch | ball | teleport
+    dto.VisibleTrap:
+      type: object
+      properties:
+        active:
+          type: boolean
+          description: false while a ball that struck a mouse is disarmed
+        facing:
+          type: string
+          description: ball movement direction
+        position:
+          maxItems: 2
+          minItems: 2
+          type: array
+          items:
+            type: integer
+        type:
+          type: string
+          description: ball
+    gamesdk.PublicError:
+      type: object
+      properties:
+        code:
+          type: integer
+        errors:
+          type: array
+          items:
+            type: string
+    player.LogMessage:
+      type: object
+      properties:
+        message:
+          type: string
+        time:
+          type: string
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      name: X-Auth-Token
+      in: header
+x-original-swagger-version: '2.0'
