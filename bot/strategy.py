@@ -19,10 +19,12 @@ NEIGHBORS = ((1, 0), (-1, 0), (0, 1), (0, -1))
 # few turns: round 18516 needs 38 steps and round 18518 needs 71 before any cell is closer
 # to the center. A whole known map is a few thousand cells, so this costs a millisecond.
 ROUTE_STEPS = 200
-# Turns without getting closer to the center before a mouse starts sweeping the ring, and
-# how far ahead along the ring it aims. Half the squad sweeps each way.
-SWEEP_TURNS = 30
-SWEEP_AHEAD = 80
+# How much closer than the start a route out of a dead end must get before it is worth
+# taking. One cell of gain sent a mouse back into the pocket it had just left: live round
+# 18556 walked (233,313) <-> (229,312) for 200 turns, and the pocket cell was 3.4 closer.
+ROUTE_GAIN = 6.0
+# Cells one route search may expand before it gives up.
+ROUTE_CELLS = 8000
 # How far the search for an unexplored edge may look, and how much closer to the center a
 # turn's own move must get before the mouse stops exploring and just walks in.
 FRONTIER_STEPS = 120
@@ -130,8 +132,44 @@ def search(
     return path
 
 
+# Balls seen on the turn before, with the way they were rolling: a ball leaves the 180° arc
+# behind the squad and keeps rolling, and that is how mice were still hit after the visible
+# balls were avoided. Cleared when the round changes.
+_BALL_SEEN: dict[str, list[tuple[tuple[int, int], str, int]]] = {}
+
+
+def _roll(
+    pos: tuple[int, int],
+    facing: str,
+    steps: int,
+    memory: Memory,
+    table: dict[str, tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Cells a ball crosses over `steps` cells of travel, bouncing off what we know."""
+    cells: list[tuple[int, int]] = []
+    for _ in range(steps):
+        if facing not in table:
+            break
+        dx, dy = table[facing]
+        nxt = (pos[0] + dx, pos[1] + dy)
+        if nxt in memory.walls or nxt in memory.blocked or nxt not in memory.floors:
+            facing = opposite(facing)
+            dx, dy = table[facing]
+            nxt = (pos[0] + dx, pos[1] + dy)
+            if nxt in memory.walls or nxt in memory.blocked or nxt not in memory.floors:
+                break
+        cells.append(nxt)
+        pos = nxt
+    return cells
+
+
 def ball_cells(arena: Arena, memory: Memory) -> set[tuple[int, int]]:
-    """Cells a rolling ball crosses this turn (4 steps, bounce off walls)."""
+    """Cells a rolling ball crosses this turn, the hit of 75% of max HP it carries.
+
+    Six cells, not the four the rules quote, and the ball itself: round 18553 log shows
+    a ball 4 cells along its axis on one turn and 6 on the next (the bounce inside the
+    turn), and our mice took the hit at step 1 to 5 of their paths all the same.
+    """
     table = deltas(memory.y_up)
     danger: set[tuple[int, int]] = set()
     for ball in arena.traps:
@@ -139,7 +177,8 @@ def ball_cells(arena: Arena, memory: Memory) -> set[tuple[int, int]]:
             continue
         pos = ball.position
         facing = ball.facing
-        for _ in range(4):
+        danger.add(pos)
+        for _ in range(6):
             dx, dy = table[facing]
             nxt = (pos[0] + dx, pos[1] + dy)
             if nxt in memory.walls or nxt in memory.blocked or nxt not in memory.floors:
@@ -150,6 +189,16 @@ def ball_cells(arena: Arena, memory: Memory) -> set[tuple[int, int]]:
                     break
             danger.add(nxt)
             pos = nxt
+    seen = _BALL_SEEN.setdefault(arena.round_id, [])
+    for pos, facing, turn in seen:
+        if turn != arena.turn_no - 1:
+            continue
+        danger.add(pos)
+        for cell in _roll(pos, facing, 6, memory, table):
+            danger.add(cell)
+    _BALL_SEEN[arena.round_id] = [
+        (ball.position, ball.facing, arena.turn_no) for ball in arena.traps if ball.active
+    ]
     return danger
 
 
@@ -530,6 +579,7 @@ def _route_bfs(
     prev: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
     depth = {start: 0}
     frontier = [start]
+    seen = 1
     for step in range(1, horizon + 1):
         nxt_frontier: list[tuple[int, int]] = []
         closer: list[tuple[int, int]] = []
@@ -541,8 +591,13 @@ def _route_bfs(
                 prev[nxt] = cur
                 depth[nxt] = step
                 nxt_frontier.append(nxt)
-                if math.hypot(nxt[0] - tx, nxt[1] - ty) < here - 1e-9:
+                if math.hypot(nxt[0] - tx, nxt[1] - ty) < here - ROUTE_GAIN:
                     closer.append(nxt)
+        seen += len(nxt_frontier)
+        if seen > ROUTE_CELLS:
+            # A 200-step horizon over open fog is a quarter of a million cells: five mice
+            # of that per turn stopped the live bot dead at turn 44 of round 18558.
+            break
         if closer:
             return prev, depth, closer
         if not nxt_frontier:
@@ -747,23 +802,6 @@ def _resolve_paths(
     return paths
 
 
-def _sweep_point(mouse: Mouse, center: tuple[float, float], side: int) -> tuple[float, float]:
-    """A point far along the ring corridor, one way around the center.
-
-    Two ring corridors with no radial opening in sight is why the squad circles the rim: a
-    step along the ring is never more than a fraction of a cell closer to the center, so a
-    mouse that may only take closer steps walks one way until the ring curves, flips back,
-    and never gets in. Sweeping aims well past that point instead.
-    """
-    vx = center[0] - mouse.position[0]
-    vy = center[1] - mouse.position[1]
-    norm = math.hypot(vx, vy) or 1.0
-    return (
-        mouse.position[0] - vy / norm * SWEEP_AHEAD * side,
-        mouse.position[1] + vx / norm * SWEEP_AHEAD * side,
-    )
-
-
 def _frontier_step(
     start: tuple[int, int],
     memory: Memory,
@@ -785,10 +823,16 @@ def _frontier_step(
     here = math.hypot(start[0] - cx, start[1] - cy)
     committed = memory.route.get(mouse_id)
     if committed is not None and committed in memory.frontier:
-        if math.hypot(committed[0] - cx, committed[1] - cy) < here - 2:
+        age = memory.route_turns.get(mouse_id, 0)
+        if age <= FRONTIER_STEPS // max(1, speed) + 8 and math.hypot(
+            committed[0] - cx, committed[1] - cy
+        ) < here - 2:
             path = _path_to(start, committed, walls, ROUTE_STEPS)
             if path:
+                memory.route_turns[mouse_id] = age + 1
                 return path[:speed]
+    memory.route.pop(mouse_id, None)
+    memory.route_turns.pop(mouse_id, None)
     prev: dict[tuple[int, int], tuple[int, int] | None] = {start: None}
     frontier = [start]
     best: tuple[int, int] | None = None
@@ -824,6 +868,32 @@ def _frontier_step(
     return path[:speed]
 
 
+def _learn_refused(arena: Arena, memory: Memory) -> None:
+    """Remember a step the server cut as a collision, and forget the ones walked through.
+
+    In round 18552 one mouse stood on the same cell for over 100 turns: its route ended on
+    a cell the server answered `collision` at step 0, with no second mouse of ours in the
+    round, so the cell holds a mouse of another squad that the 180° view misses. The map
+    knew nothing of it, the route stayed committed, and every turn the same path was sent.
+    A refused step drops the commitment and counts as stuck, so the next turn plans again.
+    """
+    for result in arena.moves:
+        path = memory.last_paths.get(result.mouse_id) or []
+        if not path:
+            continue
+        if result.reason in ("collision", "wall") and result.steps < len(path):
+            memory.route.pop(result.mouse_id, None)
+            memory.route_turns.pop(result.mouse_id, None)
+            memory.stuck[result.mouse_id] = memory.stuck.get(result.mouse_id, 0) + 2
+        if result.reason == "trap" and result.steps < len(path):
+            # The server never lists a hidden trap: trapEvents is empty in every recorded
+            # round, so the only way to learn one is to be hit. Remember the cell, or the
+            # squad behind the mouse walks into it too (round 18557: 13 trap deaths).
+            cell = path[result.steps]
+            memory.blocked.add(cell)
+            memory.traps[cell] = {"type": "hit", "active_from": 0}
+
+
 def plan(arena: Arena, memory: Memory) -> dict:
     notes: list[str] = []
     memory.planned_paths = {}
@@ -840,6 +910,11 @@ def plan(arena: Arena, memory: Memory) -> dict:
             notes.append(f"recall {len(mice)} mice, penalty<={fine}")
             return {"mice": [], "recall": True, "notes": notes}
 
+    _learn_refused(arena, memory)
+    for mouse in mice:
+        if memory.stuck.get(mouse.id, 0) >= 5:
+            # Standing still for five turns is a stale commitment, not a wall: plan again.
+            memory.route.pop(mouse.id, None)
     floors = set(memory.floors)
     for mouse in mice:
         floors.add(mouse.position)
@@ -1052,29 +1127,27 @@ def plan(arena: Arena, memory: Memory) -> dict:
     wanted: dict[str, list[tuple[int, int]]] = {}
     others = {mouse.position for mouse in mice}
     free = [mouse for mouse in free if mouse.id not in busy]
-    for order, mouse in enumerate(free):
+    for mouse in free:
         target, exact, kind = assignments[mouse.id]
-        # No way in for a while: sweep the ring one way instead of flipping back and forth.
-        if memory.center is not None and kind in ("center", "explore", "exit"):
-            radius = math.hypot(mouse.position[0] - memory.center[0], mouse.position[1] - memory.center[1])
-            best = memory.radius_best.get(mouse.id)
-            if best is None or radius < best - 1.0:
-                memory.radius_best[mouse.id] = radius if best is None else min(best, radius)
-                memory.radius_turn[mouse.id] = arena.turn_no
-                memory.sweep.pop(mouse.id, None)
-            elif arena.turn_no - memory.radius_turn.get(mouse.id, arena.turn_no) >= SWEEP_TURNS:
-                side = memory.sweep.get(mouse.id)
-                if side is None:
-                    side = 1 if order % 2 else -1
-                    memory.sweep[mouse.id] = side
-                    memory.route.pop(mouse.id, None)
-                target = _sweep_point(mouse, memory.center, side)
-                notes.append(f"{mouse.id} sweep {side:+d}")
         if memory.stuck.get(mouse.id, 0) >= 3 and kind in ("explore", "center"):
             k = memory.stuck[mouse.id]
             target = (target[0] + ((k % 4) - 1) * 7, target[1] + (((k // 2) % 4) - 1) * 7)
         banned = set(balls)
         banned.discard(mouse.position)
+        # Standing on the same spot for turns: live round 18556 had a mouse with 3 coins
+        # walking between (229,312) and (233,313) for 200 turns, 204 cells from the centre.
+        # A mouse that has not got closer for 8 turns may not step back onto the cell its
+        # last planned path started on.
+        if memory.center is not None:
+            radius = math.hypot(mouse.position[0] - memory.center[0], mouse.position[1] - memory.center[1])
+            best = memory.radius_best.get(mouse.id)
+            if best is None or radius < best - 0.5:
+                memory.radius_best[mouse.id] = radius
+                memory.radius_turn[mouse.id] = arena.turn_no
+            elif arena.turn_no - memory.radius_turn.get(mouse.id, arena.turn_no) >= 8:
+                spent = memory.last_paths.get(mouse.id) or []
+                if spent:
+                    banned.add(spent[0])
         trap_block = set(active_traps)
         if mouse.cap > 0:
             trap_block = {pos for pos in trap_block if memory.traps.get(pos, {}).get("type") != "hatch"}
