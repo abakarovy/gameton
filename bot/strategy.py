@@ -897,6 +897,53 @@ def _learn_refused(arena: Arena, memory: Memory) -> None:
             memory.traps[cell] = {"type": "hit", "active_from": 0}
 
 
+def _ring_step(
+    start: tuple[int, int],
+    memory: Memory,
+    blocked: set[tuple[int, int]],
+    speed: int,
+    mouse_id: str,
+) -> list[tuple[int, int]]:
+    """Walk the ring corridor one way round to find a radial way in, never turning back.
+
+    The rules put two ring corridors in the maze, one at the outer border and one at about
+    half the radius, and every recorded round stops short of the second: round 18521 reached
+    radius 293, round 18556 radius 204 of a 411 disk. The way on to the centre is a radial
+    corridor off the ring, so a mouse that cannot get closer has to cover the ring. Crossing
+    it both ways only undoes it, so each mouse keeps one hand for the whole round and never
+    steps outward.
+    """
+    if memory.center is None:
+        return []
+    cx, cy = memory.center
+    hand = memory.sweep.get(mouse_id)
+    if hand is None:
+        hand = 1 if sum(map(ord, mouse_id)) % 2 else -1
+        memory.sweep[mouse_id] = hand
+    path: list[tuple[int, int]] = []
+    pos = start
+    for _ in range(speed):
+        r = math.hypot(pos[0] - cx, pos[1] - cy)
+        best: tuple[float, tuple[int, int]] | None = None
+        for dx, dy in NEIGHBORS:
+            nxt = (pos[0] + dx, pos[1] + dy)
+            if nxt in blocked or nxt in path:
+                continue
+            nr = math.hypot(nxt[0] - cx, nxt[1] - cy)
+            if nr > r + 2.5:
+                continue
+            # Progress with the hand around the centre, and every cell gained inward.
+            tang = ((pos[0] - cx) * -dy + (pos[1] - cy) * dx) * hand
+            score = (r - nr) * 4.0 + tang * 0.25
+            if best is None or score > best[0]:
+                best = (score, nxt)
+        if best is None or best[0] <= 0:
+            break
+        pos = best[1]
+        path.append(pos)
+    return path
+
+
 def plan(arena: Arena, memory: Memory) -> dict:
     notes: list[str] = []
     memory.planned_paths = {}
@@ -1189,6 +1236,8 @@ def plan(arena: Arena, memory: Memory) -> dict:
             end_r = start_r if not path else math.hypot(path[-1][0] - center[0], path[-1][1] - center[1])
             if start_r - end_r < INWARD_GAIN:
                 explore = _frontier_step(mouse.position, memory, blocked, mouse.speed, mouse.id)
+                if not explore:
+                    explore = _ring_step(mouse.position, memory, blocked, mouse.speed, mouse.id)
                 if explore:
                     path = explore
                     notes.append(f"{mouse.id} explore -> {path[-1]}")
