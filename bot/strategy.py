@@ -888,6 +888,12 @@ def _learn_refused(arena: Arena, memory: Memory) -> None:
             memory.route.pop(result.mouse_id, None)
             memory.route_turns.pop(result.mouse_id, None)
             memory.stuck[result.mouse_id] = memory.stuck.get(result.mouse_id, 0) + 2
+        if result.reason == "dead" and result.steps == 0:
+            # A mouse that is already dead when the turn starts stood on a full trap: the
+            # server fires traps under standing mice before it applies any command. Round
+            # 18573 lost mice at turns 13 and 19 that way with no path to blame.
+            memory.blocked.add(result.position)
+            memory.traps[result.position] = {"type": "hit", "active_from": 0}
         if result.reason == "trap" and result.steps < len(path):
             # The server never lists a hidden trap: trapEvents is empty in every recorded
             # round, so the only way to learn one is to be hit. Remember the cell, or the
@@ -918,6 +924,9 @@ def _ring_step(
     cx, cy = memory.center
     hand = memory.sweep.get(mouse_id)
     if hand is None:
+        # One hand per mouse for the round, never re-chosen: the sector-sharing variant
+        # (pick the way with the nearest uncovered degree) flipped hands and measured worse
+        # (gain 39.44 -> 38.81, idle 0.135 -> 0.177, reversals 0.087 -> 0.096).
         hand = 1 if sum(map(ord, mouse_id)) % 2 else -1
         memory.sweep[mouse_id] = hand
     path: list[tuple[int, int]] = []
