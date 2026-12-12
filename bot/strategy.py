@@ -352,11 +352,14 @@ def _loot_targets(arena: Arena, memory: Memory) -> list[tuple[float, tuple[int, 
     for pos in arena.armors:
         targets.append((28.0, pos, "armor"))
     for pos in arena.caps:
-        targets.append((16.0, pos, "cap"))
+        # A cap eats one trap damage, and a trap is what kills this squad: rounds 18565 and
+        # 18566 lost 16 and 13 mice to trap steps, against 10 to enemies. A cap was priced
+        # below a single coin.
+        targets.append((45.0, pos, "cap"))
     for x, y, amount in arena.cheese:
         if amount > 0:
             # Cheese is 50 HP: worth walking for, not just stepping on.
-            targets.append((22.0, (x, y), "cheese"))
+            targets.append((30.0, (x, y), "cheese"))
     return targets
 
 
